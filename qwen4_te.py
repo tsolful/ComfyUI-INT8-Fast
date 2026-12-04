@@ -111,6 +111,7 @@ class Qwen4MoeConfig:
     stop_tokens: list = field(default_factory=lambda: [248044, 248046])
     lm_head: bool = True
     vision: bool = False
+    ple_debug: str = "normal"   # normal | off | shards_lexicographic (diagnostics)
     image_token_id: int = 248056
     video_token_id: int = 248057
 
@@ -446,6 +447,12 @@ class Qwen4NGramEmbedding(nn.Module):
         if self.padded % self.parts:
             raise ValueError(f"n-gram table rows {self.padded} not divisible by {self.parts} shards")
         self.rows = self.padded // self.parts
+        # position of a row block in the concatenated table -> shard tensor that holds it
+        self.ple_debug = config.ple_debug
+        if config.ple_debug == "shards_lexicographic":   # shard_0, shard_1, shard_10, shard_100, ...
+            self.block_to_shard = sorted(range(self.parts), key=lambda i: str(i))
+        else:
+            self.block_to_shard = list(range(self.parts))
         self.register_buffer("mults", torch.tensor(_layer_multipliers(config.vocab_size, self.ngram_size, ple_index,
                                                                       config.seed), dtype=torch.long), persistent=False)
         self.register_buffer("head_sizes", torch.tensor(sizes, dtype=torch.long), persistent=False)
@@ -493,7 +500,7 @@ class Qwen4NGramEmbedding(nn.Module):
         out = None
         for sid in torch.unique(shard).tolist():
             sel = (shard == sid).nonzero(as_tuple=True)[0]
-            emb = getattr(self.ngram_embedding, f"shard_{sid}")
+            emb = getattr(self.ngram_embedding, f"shard_{self.block_to_shard[sid]}")
             w = getattr(emb, "weight", None)
             if hasattr(emb, "host_rows") and (w is None or w.device.type != input_ids.device.type):
                 rows = emb.host_rows(local[sel].to(input_ids.device), out_dtype=out_dtype)
@@ -522,6 +529,8 @@ class Qwen4PLE(nn.Module):
 
     def forward(self, h, input_ids, conv_mask=None, cache=None):
         s = h.shape[1]
+        if self.ple_embedding.ple_debug == "off":
+            return torch.zeros_like(h)
         emb = self.ple_embedding(input_ids, last=s if input_ids.shape[1] != s else None).to(h.dtype)
         key = self.norm_key(self.key_proj(emb)).unflatten(-1, (self.hc, self.hidden))
         value = self.value_proj(emb)
@@ -925,9 +934,11 @@ class Qwen4MoETextEncoderLoader:
                           {"tooltip": "Qwen4-MoE weights. For the HF release put all 33 shards in one folder under "
                                       "models/text_encoders and pick model-00001-of-00033.safetensors."}),
             "device": (["default", "cpu"], {"default": "default"}),
+        }, "optional": {
+            "ple_debug": (["normal", "off", "shards_lexicographic"], {"default": "normal", "tooltip": "Diagnostics for the n-gram (PLE) embedding: off = drop the PLE branch; shards_lexicographic = assume the 128 table shards are concatenated in text order (shard_0, shard_1, shard_10, ...)."}),
         }}
 
-    def load(self, clip_name, device="default"):
+    def load(self, clip_name, device="default", ple_debug="normal"):
         full = folder_paths.get_full_path("text_encoders", clip_name)
         if full is None:
             raise RuntimeError(f"Qwen4 loader: text encoder not found: {clip_name}")
@@ -941,6 +952,7 @@ class Qwen4MoETextEncoderLoader:
         if "model.embed_tokens.weight" not in sd:
             raise RuntimeError("Qwen4 loader: no model.language_model.embed_tokens.weight — not a Qwen4-MoE checkpoint?")
         config = detect_config(sd)
+        config["ple_debug"] = ple_debug
         if config.get("ple_layer_ids"):
             li = config["ple_layer_ids"][0] - 1
             w0 = sd.get(f"model.layers.{li}.ple.ple_embedding.ngram_embedding.shard_0.weight")
