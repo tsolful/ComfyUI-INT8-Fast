@@ -9,6 +9,9 @@ Formats (all ConvRot-rotated, all run with int8 activations at runtime):
   asym_w4a8_int8   comfy-kitchen AsymW4A8Int8Layout, 4-bit codes + Lloyd-Max
                    codebook, fp8 group scales (kitchen PR #90)
   w6a8_int8        same layout, uniform 6-bit codes (kitchen PR #191)
+  w5a8_int8        same layout, uniform 5-bit codes [N, 5K/8] (kitchen #303)
+  w3a8_int8        same layout, 3-bit codes + 8-entry Lloyd-Max codebook
+                   [N, 3K/8] (kitchen #303; needs GPTQ to be usable)
   Fused MoE expert banks [E, N, K] are quantized as one [E*N, K] matrix and
   carry "num_experts" in their conf (layout verified against Comfy-Org files).
 
@@ -36,7 +39,20 @@ import torch.nn.functional as F
 FORMAT_INT8 = "int8_tensorwise"
 FORMAT_W4A8 = "asym_w4a8_int8"
 FORMAT_W6A8 = "w6a8_int8"
-GROUPED_BITS = {FORMAT_W4A8: 4, FORMAT_W6A8: 6}
+# 3- and 5-bit widths of the same AsymW4A8Int8Layout (comfy-kitchen PR #303,
+# v0.2.42): 3-bit codes index an 8-entry Lloyd-Max codebook, 5-bit codes are
+# uniform (c - 16). Loader side: ComfyUI's _GROUPED_INT8_FORMATS / QUANT_ALGOS.
+FORMAT_W3A8 = "w3a8_int8"
+FORMAT_W5A8 = "w5a8_int8"
+GROUPED_BITS = {FORMAT_W3A8: 3, FORMAT_W4A8: 4, FORMAT_W5A8: 5, FORMAT_W6A8: 6}
+BITS_FORMAT = {v: k for k, v in GROUPED_BITS.items()}
+# packed rows need every bit plane 8-byte aligned (kitchen _check_plane_layout)
+PLANE_K_ALIGN = {3: 64, 4: 16, 5: 64, 6: 32}
+
+
+def uses_codebook(bits, codebook):
+    """3-bit always uses its 8-entry codebook; 4-bit optionally; 5/6 never."""
+    return bits == 3 or (bits == 4 and bool(codebook))
 INT8_CONVROT_GROUPS = (256, 64, 16)
 GROUPED_CONVROT = 256  # kitchen fused kernels support ConvRot 256 only
 
@@ -129,35 +145,66 @@ def kitchen_support(bits):
         "scale_search": "scale_search" in params,
         "codebook_tensor": "codebook_tensor" in params,
     }
-    if bits == 6:
+    for b in (bits if isinstance(bits, (list, tuple, set)) else (bits,)):
+        if b == 4:
+            continue
         if not caps["bits"]:
             raise RuntimeError(
-                "This comfy-kitchen has no 6-bit support (AsymW4A8Int8Layout.quantize "
-                "lacks 'bits'). Update comfy-kitchen to a build with PR #191.")
+                f"This comfy-kitchen has no {b}-bit support (AsymW4A8Int8Layout.quantize "
+                "lacks 'bits'). Update comfy-kitchen (6-bit: PR #191, 3/5-bit: v0.2.42+).")
+        if b in (3, 5):
+            _probe_bits(QuantizedTensor, caps, b)
+        fmt = BITS_FORMAT[b]
         try:
             from comfy.quant_ops import QUANT_ALGOS
-            if FORMAT_W6A8 not in QUANT_ALGOS:
+            if fmt not in QUANT_ALGOS:
                 logging.warning(
-                    "W6A8: this ComfyUI does not register 'w6a8_int8' (ComfyUI PR #16483). "
-                    "Conversion works, but LOADING the output needs a newer ComfyUI.")
+                    f"{fmt}: this ComfyUI does not register '{fmt}'. Conversion works, but "
+                    "LOADING the output needs a ComfyUI with that format in quant_ops."
+                    "QUANT_ALGOS and ops._GROUPED_INT8_FORMATS.")
         except Exception:
             pass
     return QuantizedTensor, caps
+
+
+_PROBED_BITS = set()
+
+
+def _probe_bits(QuantizedTensor, caps, bits):
+    """Quantize a tiny tensor at 'bits' and check the packed width, so an older
+    comfy-kitchen that silently ignores bits=3/5 fails here, not mid-file."""
+    if bits in _PROBED_BITS:
+        return
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    w = torch.randn(16, 256, device=dev, dtype=torch.bfloat16)
+    try:
+        kw = _kitchen_kwargs(bits, 16, torch.float8_e4m3fn, True, True, caps)
+        qt = QuantizedTensor.from_float(w, "AsymW4A8Int8Layout", **kw)
+        width = qt._qdata.shape[-1]
+    except Exception as ex:
+        raise RuntimeError(f"comfy-kitchen rejected {bits}-bit quantization ({ex}). "
+                           "Update comfy-kitchen to v0.2.42 or newer.")
+    if width != 256 * bits // 8:
+        raise RuntimeError(f"comfy-kitchen produced width {width} for {bits}-bit (expected "
+                           f"{256 * bits // 8}). Update comfy-kitchen to v0.2.42 or newer.")
+    _PROBED_BITS.add(bits)
 
 
 def _kitchen_kwargs(bits, group, scale_dtype, codebook, scale_search, caps,
                     cb_tensor=None, use_cb=None):
     kw = {"group_size": int(group), "convrot_groupsize": GROUPED_CONVROT,
           "symmetric": True, "scale_dtype": scale_dtype}
-    if bits == 6:
-        kw["bits"] = 6
+    if bits in (5, 6):
+        # uniform codes, no codebook; grid-aware scale search where supported
+        kw["bits"] = bits
         kw["codebook"] = False
         if caps.get("scale_search"):
             kw["scale_search"] = bool(scale_search)
     else:
-        kw["codebook"] = bool(codebook if use_cb is None else use_cb)
+        # 3-bit: always the 8-entry codebook; 4-bit: optional 16-entry codebook
+        kw["codebook"] = True if bits == 3 else bool(codebook if use_cb is None else use_cb)
         if caps.get("bits"):
-            kw["bits"] = 4
+            kw["bits"] = bits
         if cb_tensor is not None:
             kw["codebook_tensor"] = cb_tensor
     return kw
@@ -219,7 +266,8 @@ def quantize_grouped(w, bits, group, scale_dtype, codebook, scale_search, kitche
         return out
 
     rows = max(1, _CHUNK_ELEMS_GROUPED // k)
-    if n <= rows or (bits == 4 and codebook and not caps.get("codebook_tensor")):
+    want_cb = uses_codebook(bits, codebook)
+    if n <= rows or (want_cb and not caps.get("codebook_tensor")):
         if n > rows:
             logging.warning(
                 f"Quantize: this comfy-kitchen cannot share a codebook across chunks; "
@@ -228,7 +276,7 @@ def quantize_grouped(w, bits, group, scale_dtype, codebook, scale_search, kitche
         weight, s_rel, s_ch, cb = part["weight"], part["weight_s_rel"], part["weight_s_channel"], part["codebook"]
     else:
         cb, use_cb = None, None
-        if bits == 4 and codebook:
+        if want_cb:
             idx = torch.linspace(0, n - 1, steps=min(n, rows)).round().long()
             probe = call(w2.index_select(0, idx))
             cb = probe["codebook"]
@@ -294,34 +342,58 @@ def flatten_parts(parts):
     return out
 
 
+def _get_planes(p, n, k, width):
+    """Unpack one bit plane: k codes of 'width' bits, 8//width per byte, code c in
+    byte c//(8//width) at bit width*(c%(8//width))."""
+    per = 8 // width
+    plane = p.to(torch.int32)
+    mask = (1 << width) - 1
+    return torch.stack([(plane >> (width * j)) & mask for j in range(per)], dim=-1).reshape(n, k)
+
+
+def _put_plane(vals, width):
+    n, k = vals.shape
+    per = 8 // width
+    v = vals.reshape(n, k // per, per)
+    out = torch.zeros((n, k // per), dtype=torch.int32, device=vals.device)
+    for j in range(per):
+        out |= v[..., j] << (width * j)
+    return out.to(torch.uint8)
+
+
 def unpack_codes(packed, k, bits):
-    """Packed int8 [n, k*bits/8] -> unsigned codes int32 [n, k].
-    Nibble plane: even col = low nibble. 6-bit adds a k/4-byte plane holding
-    each code's top 2 bits (col c -> byte c//4, bits 2*(c%4))."""
+    """Packed int8 [n, k*bits/8] -> unsigned codes int32 [n, k] (kitchen layout):
+      4-bit: K/2-byte nibble plane (even col = low nibble)
+      6-bit: nibble plane, then K/4-byte plane of the top 2 bits
+      5-bit: nibble plane, then K/8-byte plane of the top bit
+      3-bit: K/4-byte plane of the low 2 bits, then K/8-byte plane of the top bit"""
     p = packed.view(torch.uint8) if packed.dtype == torch.int8 else packed
     n = p.shape[0]
-    codes = torch.empty((n, k), dtype=torch.int32, device=p.device)
-    lo = p[:, : k // 2]
-    codes[:, 0::2] = (lo & 0x0F).to(torch.int32)
-    codes[:, 1::2] = (lo >> 4).to(torch.int32)
+    if bits == 3:
+        lo2 = _get_planes(p[:, : k // 4], n, k, 2)
+        top = _get_planes(p[:, k // 4: k // 4 + k // 8], n, k, 1)
+        return lo2 | (top << 2)
+    codes = _get_planes(p[:, : k // 2], n, k, 4)
     if bits == 6:
-        hi = p[:, k // 2: k // 2 + k // 4].to(torch.int32)
-        top = torch.stack([(hi >> (2 * j)) & 0x3 for j in range(4)], dim=-1).reshape(n, k)
-        codes |= top << 4
+        codes |= _get_planes(p[:, k // 2: k // 2 + k // 4], n, k, 2) << 4
+    elif bits == 5:
+        codes |= _get_planes(p[:, k // 2: k // 2 + k // 8], n, k, 1) << 4
     return codes
 
 
 def pack_codes(codes, bits):
     """Exact inverse of unpack_codes: unsigned codes [n, k] -> uint8 [n, k*bits/8]."""
     c = codes.to(torch.int32)
-    n, k = c.shape
-    lo = c & 0x0F
-    nib = (lo[:, 0::2] | (lo[:, 1::2] << 4)).to(torch.uint8)
+    if bits == 3:
+        return torch.cat([_put_plane(c & 0x3, 2), _put_plane((c >> 2) & 0x1, 1)], dim=1).contiguous()
+    nib = _put_plane(c & 0x0F, 4)
     if bits == 4:
         return nib.contiguous()
-    top = ((c >> 4) & 0x3).reshape(n, k // 4, 4)
-    hi = (top[..., 0] | (top[..., 1] << 2) | (top[..., 2] << 4) | (top[..., 3] << 6)).to(torch.uint8)
-    return torch.cat([nib, hi], dim=1).contiguous()
+    if bits == 6:
+        return torch.cat([nib, _put_plane((c >> 4) & 0x3, 2)], dim=1).contiguous()
+    if bits == 5:
+        return torch.cat([nib, _put_plane((c >> 4) & 0x1, 1)], dim=1).contiguous()
+    raise ValueError(f"unsupported bit width {bits}")
 
 
 @torch.no_grad()
@@ -337,8 +409,10 @@ def decode_grouped(parts, k, bits, group, device, rotated=False, rows=None):
     n = w.shape[0]
     codes = unpack_codes(w, k, bits)
     cb = parts.get("weight_codebook")
-    if bits == 4 and cb is not None:
+    if bits in (3, 4) and cb is not None:
         lvl = cb.to(device=device, dtype=torch.float32)[codes.long()]
+    elif bits == 3:
+        raise RuntimeError("3-bit weight without its codebook (weight_codebook) cannot be decoded")
     else:
         lvl = codes.to(torch.float32) - float(1 << (bits - 1))
     del codes
@@ -444,7 +518,8 @@ def weight_error(src, parts, spec, device):
 
 
 def fmt_short(spec):
-    return {FORMAT_INT8: "int8", FORMAT_W4A8: "w4a8", FORMAT_W6A8: "w6a8"}.get(
+    return {FORMAT_INT8: "int8", FORMAT_W3A8: "w3a8", FORMAT_W4A8: "w4a8",
+            FORMAT_W5A8: "w5a8", FORMAT_W6A8: "w6a8"}.get(
         spec["format"], spec["format"])
 
 
@@ -509,6 +584,72 @@ class SourceReader:
     def meta_state_dict(self):
         return {k: torch.empty(self.shape(k), dtype=self.dtype(k) or torch.uint8, device="meta")
                 for k in self.keys}
+
+
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.safetensors$", re.IGNORECASE)
+
+
+def shard_paths(path):
+    """All sibling shards of a sharded HF checkpoint ('model-00001-of-00033.safetensors'
+    selects the whole set), else [path]."""
+    path = str(path)
+    folder, name = os.path.split(path)
+    m = _SHARD_RE.match(name)
+    if not m:
+        return [path]
+    prefix, total = m.group(1), int(m.group(3))
+    out = [os.path.join(folder, f"{prefix}-{i:05d}-of-{m.group(3)}.safetensors") for i in range(1, total + 1)]
+    missing = [p for p in out if not os.path.exists(p)]
+    if missing:
+        raise RuntimeError(f"sharded checkpoint incomplete: {len(missing)} of {total} shards missing "
+                           f"(e.g. {os.path.basename(missing[0])}).")
+    return out
+
+
+class MultiSourceReader:
+    """SourceReader over the shards of one checkpoint (same interface)."""
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+        self.path = self.paths[0]
+        self._readers = [SourceReader(p) for p in self.paths]
+        self.metadata = dict(self._readers[0].metadata)
+        self.keys, self._owner = [], {}
+        for r in self._readers:
+            for k in r.keys:
+                if k in self._owner:
+                    raise RuntimeError(f"tensor {k} appears in two shards")
+                self._owner[k] = r
+                self.keys.append(k)
+
+    def info(self, key):
+        return self._owner[key].info(key)
+
+    def shape(self, key):
+        return self._owner[key].shape(key)
+
+    def dtype(self, key):
+        return self._owner[key].dtype(key)
+
+    def itemsize(self, key):
+        return self._owner[key].itemsize(key)
+
+    def get(self, key):
+        return self._owner[key].get(key)
+
+    def meta_state_dict(self):
+        out = {}
+        for r in self._readers:
+            out.update(r.meta_state_dict())
+        return out
+
+
+def open_source(path):
+    paths = shard_paths(path)
+    if len(paths) > 1:
+        logging.info(f"Sharded checkpoint: reading all {len(paths)} shards of {os.path.basename(paths[0])}")
+        return MultiSourceReader(paths)
+    return SourceReader(paths[0])
 
 
 class StreamingSafetensorsWriter:
@@ -805,7 +946,10 @@ def map_modules(root, specs, want="linear"):
     found = {}
     for name, mod in root.named_modules():
         if want == "linear":
-            if not isinstance(mod, torch.nn.Linear):
+            # comfy's MixedPrecisionOps.Linear is a plain nn.Module with in/out_features
+            if not (isinstance(mod, torch.nn.Linear)
+                    or ("Linear" in type(mod).__name__ and hasattr(mod, "in_features")
+                        and hasattr(mod, "out_features") and not hasattr(mod, "num_experts"))):
                 continue
             shape = (getattr(mod, "out_features", None), getattr(mod, "in_features", None))
         elif want == "embedding":
@@ -864,6 +1008,8 @@ class FakeQuantSession:
         self._emb_cache = {}
         self._saved = {}
         self.active = set()
+        self.enabled = None  # optional subset of bases fake-quantized while quant=True
+        self.err_scale = None  # optional {base: f}: shrink the weight error by f (GPTQ emulation)
 
     # ---- weights from the written file ----
     def parts(self, base):
@@ -878,7 +1024,9 @@ class FakeQuantSession:
         for n in names:
             key = f"{base}.{n}"
             if key in keys:
-                out[n] = self.out.get(key)
+                v = self.out.get(key)
+                if v is not None:  # e.g. W5/W6 layers have no codebook
+                    out[n] = v
         if self._live:
             nb = sum(t.numel() * t.element_size() for t in out.values())
             if self._part_cache_bytes + nb <= self._PART_CACHE_BYTES:
@@ -916,11 +1064,18 @@ class FakeQuantSession:
                     self.hsum[base] = self.hsum.get(base, 0) + xr.pow(2).sum(0)
                     self.hcount[base] = self.hcount.get(base, 0) + xr.shape[0]
                     return None
+                if self.enabled is not None and base not in self.enabled:
+                    return None  # this layer runs at reference precision in this pass
                 a_s = (xr.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-30)
                 xq = (xr / a_s).round_().clamp_(-128, 127).mul_(a_s)
                 y = xq @ self.weight(base, x.device, rotated=True).T
                 if getattr(mod, "bias", None) is not None:
                     y = y + mod.bias.to(device=y.device, dtype=torch.float32)
+                if self.err_scale is not None:
+                    f = self.err_scale.get(base)
+                    if f is not None and f != 1.0:
+                        o = output.reshape(-1, output.shape[-1]).to(torch.float32)
+                        y = o + f * (y - o)
                 if self.collect_local:
                     rec = self.local.setdefault(base, [])
                     if len(rec) < _LOCAL_RECORDS_PER_LAYER:

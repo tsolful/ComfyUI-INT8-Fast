@@ -52,7 +52,7 @@ import comfy.model_detection
 
 from .int8_unet_loader import MODEL_TYPE_EXCLUSIONS, MODEL_TYPE_INT8_KEEP
 from .grouped_quant import (
-    FORMAT_W4A8, FORMAT_W6A8, GROUPED_BITS,
+    FORMAT_W3A8, FORMAT_W4A8, FORMAT_W5A8, FORMAT_W6A8, GROUPED_BITS, BITS_FORMAT,
     kitchen_support, grouped_spec, int8_spec,
     SourceReader, StreamingSafetensorsWriter,
     print_plan, execute_plan, map_modules, FakeQuantSession, comfy_compiler_off,
@@ -179,14 +179,22 @@ def _build_plan(reader, donor, model_type, fmt, format_name, group, label, int8_
 _BLOCK_RE = re.compile(r"^(.*?)\.(\d+)\.")
 
 
-def _apply_w6_tail(plan, n_last, group6, label):
-    """Mixed W4A8/W6A8: switch the grouped layers of the last n_last blocks of
+def _apply_w6_tail(plan, n_last, group6, label, tail_bits=6, base_bits=4):
+    """Mixed layouts: switch the grouped layers of the last n_last blocks of
     the main block stack (the dotted prefix with the most numbered blocks,
-    e.g. 'layers' / 'single_blocks') to W6A8. Returns the number switched."""
+    e.g. 'layers' / 'single_blocks') to the higher-bit tail format (W6A8 by
+    default; W5A8 / W4A8 for W3A8 or W4A8 bases). Returns the number switched."""
     if n_last <= 0:
         return 0
+    if tail_bits <= base_bits:
+        logging.warning(f"{label}: tail format ({tail_bits}-bit) must have more bits than the base "
+                        f"({base_bits}-bit) — mixed tail ignored.")
+        return 0
     if group6 < 16 or group6 % 16:
-        raise RuntimeError(f"{label}: w6a8_group_size must be a multiple of 16.")
+        raise RuntimeError(f"{label}: tail group size must be a multiple of 16.")
+    tail_fmt = BITS_FORMAT[tail_bits]
+    tail_name = f"W{tail_bits}A8"
+    base_name = f"W{base_bits}A8"
     stacks = {}
     for e in plan:
         if e["action"] == "grouped":
@@ -194,7 +202,7 @@ def _apply_w6_tail(plan, n_last, group6, label):
             if m:
                 stacks.setdefault(m.group(1), set()).add(int(m.group(2)))
     if not stacks:
-        logging.warning(f"{label}: w6a8_last_blocks set but no numbered block stack found — all W4A8.")
+        logging.warning(f"{label}: tail blocks set but no numbered block stack found — all {base_name}.")
         return 0
     prefix = max(stacks, key=lambda p: len(stacks[p]))
     idx = sorted(stacks[prefix])
@@ -210,11 +218,11 @@ def _apply_w6_tail(plan, n_last, group6, label):
         if sp["k"] % group6:
             skipped += 1
             continue
-        e["spec"] = grouped_spec(FORMAT_W6A8, FORMAT_W6A8, sp["k"], sp["n"], group6)
+        e["spec"] = grouped_spec(tail_fmt, tail_fmt, sp["k"], sp["n"], group6)
         n6 += 1
     logging.info(f"{label}: mixed layout — {n6} layers in '{prefix}' blocks {min(tail)}-{max(tail)} "
-                 f"({len(tail)} of {len(idx)}) use W6A8 g{group6}, the rest W4A8"
-                 + (f" ({skipped} kept W4A8: K not divisible by {group6})" if skipped else "") + ".")
+                 f"({len(tail)} of {len(idx)}) use {tail_name} g{group6}, the rest {base_name}"
+                 + (f" ({skipped} kept {base_name}: K not divisible by {group6})" if skipped else "") + ".")
     return n6
 
 
@@ -422,6 +430,7 @@ class _DiffusionGroupedBase:
             req["w6a8_last_blocks"] = ("INT", {"default": 0, "min": 0, "max": 512, "tooltip": "Mixed W4A8/W6A8: the last N transformer blocks of the main block stack use W6A8 (0 = all W4A8). The last blocks carry most of the quantization error; e.g. MOSS (42 blocks): 12 roughly halves W4 output error for ~12% more file, 18 gets close to all-W6A8."})
             req["w6a8_group_size"] = (["16", "32", "64"], {"default": "16", "tooltip": "Group size of the W6A8 blocks (16 = 6.5 bits/weight, lowest error)."})
             req["int8_keep_layers"] = ("BOOLEAN", {"default": False, "tooltip": "Store the model's INT8-keep layers (MiniMax H3 token_refiner, MOSS text_embedder) as INT8 ConvRot instead of bf16."})
+            req["tail_format"] = (["w6a8", "w5a8", "w4a8"], {"default": "w6a8", "tooltip": "Format of the w6a8_last_blocks tail (must have more bits than the node's base format). W3A8 base: w4a8/w5a8/w6a8; W4A8 base: w5a8/w6a8; W5A8 base: w6a8."})
         calib = {
             "calib_model": ("MODEL", {"tooltip": "The SAME checkpoint (bf16, or fp8 weights for very large models). Needed for gptq and weights+timesteps."}),
             "calib_latent": ("LATENT", {"tooltip": "Empty latent at the resolution (and frame count) you will generate at."}),
@@ -442,14 +451,19 @@ class _DiffusionGroupedBase:
              calib_negative, calib_latent, method="rtn", gptq_damp=0.01, gptq_act_order=True,
              gptq_sequential=True, gptq_max_tokens=4096, gptq_budget_gb=4.0, gptq_holdout=False,
              calib_samples=1, bits=None, label=None, calib_clip=None, calib_prompts="",
-             w6a8_last_blocks=0, w6a8_group_size="16", int8_keep_layers=False):
+             w6a8_last_blocks=0, w6a8_group_size="16", int8_keep_layers=False,
+             tail_format="w6a8", plan_hook=None):
         bits = bits or self.BITS
-        fmt = FORMAT_W4A8 if bits == 4 else FORMAT_W6A8
-        label = label or ("W4A8 Codebook" if bits == 4 else "W6A8")
+        fmt = BITS_FORMAT[bits]
+        label = label or {3: "W3A8 Codebook", 4: "W4A8 Codebook", 5: "W5A8", 6: "W6A8"}[bits]
         gptq = method == "gptq"
         group = int(group_size)
-        if bits == 6 and (group < 16 or group % 16 != 0):
+        if bits != 4 and (group < 16 or group % 16 != 0):
             raise RuntimeError(f"{label}: group_size must be a multiple of 16, got {group}.")
+        if bits == 3 and not gptq:
+            logging.warning(f"{label}: 3-bit without GPTQ loses a lot of quality — use method=gptq "
+                            "with calibration prompts for usable results.")
+        tail_bits = {"w6a8": 6, "w5a8": 5, "w4a8": 4}.get(str(tail_format), 6)
         s_dtype = torch.float8_e4m3fn if scale_dtype == "fp8_e4m3" else torch.float32
         device = comfy.model_management.get_torch_device()
 
@@ -458,11 +472,16 @@ class _DiffusionGroupedBase:
                  if prune_donor and prune_donor != "None" else None)
         plan, metadata = _build_plan(reader, donor, model_type, fmt, format_name, group, label,
                                      int8_keep=bool(int8_keep_layers))
+        self._extra_report = {}
+        self._gptq_alt = None  # set by plan_hook: extra GPTQ widths + post-GPTQ layout choice
+        if plan_hook is not None:
+            # e.g. the auto mixed-precision node rewrites per-layer formats here
+            plan_hook(plan, s_dtype, device, label)
 
-        n_w6 = _apply_w6_tail(plan, int(w6a8_last_blocks) if bits == 4 else 0,
-                              int(w6a8_group_size), label)
+        n_w6 = _apply_w6_tail(plan, int(w6a8_last_blocks) if bits < 6 else 0,
+                              int(w6a8_group_size), label, tail_bits=tail_bits, base_bits=bits)
         if n_w6:
-            label = f"{label} + W6A8 tail"
+            label = f"{label} + W{tail_bits}A8 tail"
 
         src_bytes = sum(reader.itemsize(k) * int(torch.Size(reader.shape(k)).numel()) for k in reader.keys)
         print_plan(plan, label, 1 if s_dtype != torch.float32 else 4, src_bytes)
@@ -497,7 +516,8 @@ class _DiffusionGroupedBase:
             logging.warning(f"{label}: weights+timesteps needs calib_model, calib_latent and a prompt — "
                             "falling back to weight error only.")
             want_ts = False
-        kitchen = kitchen_support(6 if n_w6 else bits)
+        plan_bits = sorted({e["spec"]["bits"] for e in plan if e["action"] == "grouped"}) or [bits]
+        kitchen = kitchen_support(plan_bits)
 
         full_folder, filename, counter, _sub, _pref = folder_paths.get_save_image_path(
             filename_prefix, self.output_dir)
@@ -518,11 +538,23 @@ class _DiffusionGroupedBase:
                         for s in range(int(calib_samples)):
                             _sample(calib_model, pos, negative, calib_latent,
                                     calib_steps, calib_cfg, calib_seed + s)
-                prequant, pre_dec, gptq_summary = run_gptq(
-                    label, gptq_specs, mapping, run_pass, writer, kitchen, gopts, device,
-                    damp=gptq_damp, act_order=gptq_act_order, sequential=gptq_sequential,
-                    max_tokens=gptq_max_tokens, budget_gb=gptq_budget_gb, holdout=gptq_holdout,
-                    seed=calib_seed, measure_weights=measure_error != "off")
+                alt = self._gptq_alt
+                gw = StreamingSafetensorsWriter(out_path + ".alt") if alt is not None else writer
+                try:
+                    prequant, pre_dec, gptq_summary = run_gptq(
+                        label, gptq_specs, mapping, run_pass, gw, kitchen, gopts, device,
+                        damp=gptq_damp, act_order=gptq_act_order, sequential=gptq_sequential,
+                        max_tokens=gptq_max_tokens, budget_gb=gptq_budget_gb, holdout=gptq_holdout,
+                        seed=calib_seed, measure_weights=measure_error != "off",
+                        alt_bits=alt.bits if alt is not None else None,
+                        alt_sink=(lambda b, ab, p, g: alt.sink(gw, b, ab, p, g)) if alt is not None else None)
+                    if alt is not None:
+                        # choose the final layout from the REAL GPTQ weights, copy it to the output
+                        prequant = alt.finish(plan, gptq_specs, gw, writer, prequant, mapping, device,
+                                              measure_error != "off")
+                finally:
+                    if alt is not None:
+                        gw.abort()
             qmeta, records, specs, decoder_ok = execute_plan(
                 plan, writer, device, label, conf_style="header", kitchen=kitchen,
                 grouped_opts=gopts, measure_weights=measure_error != "off",
@@ -538,14 +570,16 @@ class _DiffusionGroupedBase:
 
         report = {"converter": label, "source": unet_name, "model_type": model_type,
                   "format": format_name, "group_size": group, "scale_dtype": scale_dtype,
-                  "codebook": bool(codebook) if bits == 4 else None,
-                  "scale_search": bool(scale_search) if bits == 6 else None,
+                  "codebook": True if bits == 3 else (bool(codebook) if bits == 4 else None),
+                  "scale_search": bool(scale_search) if bits in (5, 6) else None,
+                  "tail_format": f"w{tail_bits}a8" if n_w6 else None,
                   "prune_donor": prune_donor if donor is not None else None,
                   "method": method, "gptq": gptq_summary,
                   "w6a8_last_blocks": int(w6a8_last_blocks) if n_w6 else 0,
                   "w6a8_layers": n_w6, "w6a8_group_size": int(w6a8_group_size) if n_w6 else None,
                   "int8_keep_layers": bool(int8_keep_layers),
                   "measure_error": measure_error, "layers": records}
+        report.update(getattr(self, "_extra_report", None) or {})
 
         if want_ts:
             try:
@@ -616,6 +650,51 @@ class W6A8Save(_DiffusionGroupedBase):
                          calib_negative, calib_latent, **gptq)
 
 
+class W5A8Save(_DiffusionGroupedBase):
+    """bf16/fp16 diffusion model -> W5A8 (w5a8_int8), optional W6A8 tail."""
+    BITS = 5
+    DESCRIPTION = ("Convert a diffusion model to W5A8 (comfy-kitchen v0.2.42, PR #303): uniform 5-bit "
+                   "weights + int8 activations, between W4A8 and W6A8 in size and quality. "
+                   "Loading needs a ComfyUI that registers 'w5a8_int8'.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return cls._inputs(["32", "16", "64"], "32", {
+            "scale_search": ("BOOLEAN", {"default": True, "tooltip": "Kitchen's grid-aware group-scale search (better quality, slower conversion, no runtime cost)."}),
+        }, FORMAT_W5A8, "int4_models/W5A8", mixed=True)
+
+    def convert(self, unet_name, model_type, prune_donor, group_size, scale_dtype, scale_search,
+                convrot_groupsize, format_name, measure_error, dry_run, filename_prefix,
+                calib_steps=4, calib_cfg=1.0, calib_seed=0, calib_model=None,
+                calib_positive=None, calib_negative=None, calib_latent=None, **gptq):
+        return self._run(unet_name, model_type, prune_donor, group_size, scale_dtype, False,
+                         scale_search, format_name, measure_error, dry_run, filename_prefix,
+                         calib_steps, calib_cfg, calib_seed, calib_model, calib_positive,
+                         calib_negative, calib_latent, **gptq)
+
+
+class W3A8Save(_DiffusionGroupedBase):
+    """bf16/fp16 diffusion model -> W3A8 codebook (w3a8_int8), optional higher-bit tail."""
+    BITS = 3
+    DESCRIPTION = ("Convert a diffusion model to W3A8 (comfy-kitchen v0.2.42, PR #303): 3-bit weights "
+                   "with an 8-entry Lloyd-Max codebook + int8 activations. Smallest format; use "
+                   "method=gptq with calibration prompts, and ideally a W5A8/W6A8 tail. Loading needs "
+                   "a ComfyUI that registers 'w3a8_int8'.")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return cls._inputs(["16", "32", "64"], "16", {}, FORMAT_W3A8, "int4_models/W3A8", mixed=True)
+
+    def convert(self, unet_name, model_type, prune_donor, group_size, scale_dtype,
+                convrot_groupsize, format_name, measure_error, dry_run, filename_prefix,
+                calib_steps=4, calib_cfg=1.0, calib_seed=0, calib_model=None,
+                calib_positive=None, calib_negative=None, calib_latent=None, **gptq):
+        return self._run(unet_name, model_type, prune_donor, group_size, scale_dtype, True,
+                         True, format_name, measure_error, dry_run, filename_prefix,
+                         calib_steps, calib_cfg, calib_seed, calib_model, calib_positive,
+                         calib_negative, calib_latent, **gptq)
+
+
 class VideoGPTQSave(_DiffusionGroupedBase):
     """EXPERIMENTAL: GPTQ for video diffusion models (W4A8 codebook / W6A8)."""
     DESCRIPTION = ("EXPERIMENTAL GPTQ conversion for video models. Same file format as the W4A8 / W6A8 "
@@ -627,24 +706,25 @@ class VideoGPTQSave(_DiffusionGroupedBase):
     @classmethod
     def INPUT_TYPES(cls):
         return cls._inputs(["auto", "16", "32", "64"], "auto", {
-            "format": (["w4a8_codebook", "w6a8"], {"default": "w4a8_codebook"}),
-            "codebook": ("BOOLEAN", {"default": True, "tooltip": "W4A8 only: Lloyd-Max 16-level codebook."}),
-            "scale_search": ("BOOLEAN", {"default": True, "tooltip": "W6A8 only: grid-aware group-scale search."}),
+            "format": (["w4a8_codebook", "w6a8", "w5a8", "w3a8_codebook"], {"default": "w4a8_codebook"}),
+            "codebook": ("BOOLEAN", {"default": True, "tooltip": "W4A8 only: Lloyd-Max 16-level codebook (W3A8 always uses its 8-level codebook)."}),
+            "scale_search": ("BOOLEAN", {"default": True, "tooltip": "W5A8 / W6A8 only: grid-aware group-scale search."}),
         }, "auto", "video_models/GPTQ", video=True, mixed=True)
 
     def convert(self, unet_name, model_type, prune_donor, group_size, scale_dtype, format, codebook,
                 scale_search, convrot_groupsize, format_name, measure_error, dry_run,
                 filename_prefix, calib_steps, calib_cfg, calib_seed, calib_model,
                 calib_latent, calib_positive=None, calib_negative=None, **gptq):
-        bits = 4 if format == "w4a8_codebook" else 6
+        bits = {"w3a8_codebook": 3, "w4a8_codebook": 4, "w5a8": 5, "w6a8": 6}.get(format, 4)
         if group_size == "auto":
-            group_size = "16" if bits == 4 else "32"
+            group_size = "16" if bits in (3, 4) else "32"
         if not format_name or format_name == "auto":
-            format_name = FORMAT_W4A8 if bits == 4 else FORMAT_W6A8
+            format_name = BITS_FORMAT[bits]
         logging.warning("Video GPTQ is EXPERIMENTAL — compare against the RTN conversion before use.")
         return self._run(unet_name, model_type, prune_donor, group_size, scale_dtype,
-                         codebook if bits == 4 else False, scale_search if bits == 6 else True,
+                         True if bits == 3 else (codebook if bits == 4 else False),
+                         scale_search if bits in (5, 6) else True,
                          format_name, measure_error, dry_run, filename_prefix,
                          calib_steps, calib_cfg, calib_seed, calib_model, calib_positive,
                          calib_negative, calib_latent, method="gptq", bits=bits,
-                         label=f"Video GPTQ {'W4A8' if bits == 4 else 'W6A8'}", **gptq)
+                         label=f"Video GPTQ W{bits}A8", **gptq)

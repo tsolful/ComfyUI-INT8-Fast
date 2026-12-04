@@ -41,7 +41,7 @@ import math
 import torch
 
 from .grouped_quant import (
-    FORMAT_INT8, rotate_rows, quantize_grouped, quantize_int8_convrot,
+    FORMAT_INT8, BITS_FORMAT, rotate_rows, quantize_grouped, quantize_int8_convrot,
     unpack_codes, pack_codes, decode_spec, decode_int8, verify_grouped_decoder,
     weight_error, log_weight_line, FakeQuantSession, comfy_compiler_off,
 )
@@ -259,8 +259,10 @@ def _proxy(q_rot, w_rot, He):
 
 @torch.no_grad()
 def gptq_quantize_layer(src, spec, prep, h_eval, kitchen, opts, device, block=128,
-                        check_pack=False, eval_name="calibration"):
-    """GPTQ one 2D layer. Returns (parts, gptq_record)."""
+                        check_pack=False, eval_name="calibration", rtn=None):
+    """GPTQ one 2D layer. Returns (parts, gptq_record).
+    rtn: precomputed RTN parts for exactly these rows (static scales/codebook),
+    e.g. one expert's slice of a fused bank whose codebook is shared by all experts."""
     U, perm, dead, damp_used = prep
     k = spec["k"]
     shp = tuple(src.shape)
@@ -274,8 +276,9 @@ def gptq_quantize_layer(src, spec, prep, h_eval, kitchen, opts, device, block=12
 
     if grouped:
         bits, group = spec["bits"], spec["group"]
-        rtn = quantize_grouped(src, bits, group, opts["scale_dtype"], opts.get("codebook", True),
-                               opts.get("scale_search", True), kitchen, device)
+        if rtn is None:
+            rtn = quantize_grouped(src, bits, group, opts["scale_dtype"], opts.get("codebook", True),
+                                   opts.get("scale_search", True), kitchen, device)
         qw = rtn["weight"].reshape(n, -1)
         u8 = qw.view(torch.uint8) if qw.dtype == torch.int8 else qw
         if check_pack and not torch.equal(pack_codes(unpack_codes(u8, k, bits), bits), u8):
@@ -285,8 +288,14 @@ def gptq_quantize_layer(src, spec, prep, h_eval, kitchen, opts, device, block=12
         s_ch = rtn["weight_s_channel"].reshape(n)
         cb = rtn.get("weight_codebook")
         C = 1 << bits
-        levels = (cb.to(device=device, dtype=torch.float32).reshape(-1) if (bits == 4 and cb is not None)
-                  else torch.arange(C, device=device, dtype=torch.float32) - float(C // 2))
+        # codebook formats (3-bit always, 4-bit optional) pick among the codebook
+        # levels; uniform formats (4/5/6-bit) among c - C/2
+        if cb is not None:
+            levels = cb.to(device=device, dtype=torch.float32).reshape(-1)
+        elif bits == 3:
+            raise RuntimeError("GPTQ: 3-bit layer has no codebook from comfy-kitchen")
+        else:
+            levels = torch.arange(C, device=device, dtype=torch.float32) - float(C // 2)
         G = k // group
         packed = torch.empty((n, k * bits // 8), dtype=torch.uint8)
         per_row = k + G * C
@@ -407,8 +416,11 @@ def _restore_reserved_vram(old):
 
 def run_gptq(label, specs, mapping, run_pass, writer, kitchen, grouped_opts, device,
              damp=0.01, act_order=True, sequential=True, max_tokens=4096, budget_gb=4.0,
-             holdout=False, seed=0, measure_weights=True, block=128):
+             holdout=False, seed=0, measure_weights=True, block=128, alt_bits=None, alt_sink=None):
     """Calibrate + GPTQ every mapped 2D layer, writing parts to 'writer'.
+    alt_bits {base: [bits, ...]} + alt_sink(base, bits, parts, record): also
+    GPTQ-solve these extra widths with the SAME Hessian (the Hessian depends
+    only on the inputs) and hand them to alt_sink (auto mixed precision).
     Returns (done {base: {"records": {...}}}, decoder_ok, summary)."""
     import comfy.utils
     budget = max(1 << 20, int(float(budget_gb) * (1 << 30)))
@@ -419,7 +431,7 @@ def run_gptq(label, specs, mapping, run_pass, writer, kitchen, grouped_opts, dev
         session.collect_local = False
     done, gptq_recs = {}, {}
     decoder_ok = None
-    pack_checked = False
+    pack_checked, verified_bits = set(), set()
     passes = 0
     pbar = comfy.utils.ProgressBar(max(1, total_layers))
     est_total, est_passes = estimate({b: specs[b] for b in remaining}, budget_gb, holdout)
@@ -481,17 +493,22 @@ def run_gptq(label, specs, mapping, run_pass, writer, kitchen, grouped_opts, dev
                 sp = specs[b]
                 src = sp["reader"].get(sp["src_key"])
                 grouped = sp["format"] != FORMAT_INT8
-                if grouped and decoder_ok is None:
-                    decoder_ok, rel = verify_grouped_decoder(
+                bits_here = sp.get("bits")
+                if grouped and bits_here not in verified_bits:
+                    ok, rel = verify_grouped_decoder(
                         src, sp, kitchen, grouped_opts["scale_dtype"], grouped_opts.get("codebook", True),
                         grouped_opts.get("scale_search", True), device)
-                    if not decoder_ok:
-                        raise RuntimeError(f"GPTQ: decoder disagrees with comfy-kitchen (rel {rel:.2e}); "
-                                           "GPTQ needs an exact decoder — use method=rtn.")
+                    if not ok:
+                        raise RuntimeError(f"GPTQ: {bits_here}-bit decoder disagrees with comfy-kitchen "
+                                           f"(rel {rel:.2e}); GPTQ needs an exact decoder — use method=rtn.")
+                    verified_bits.add(bits_here)
+                    decoder_ok = True
                 parts, g = gptq_quantize_layer(src, sp, prep, h_eval, kitchen, grouped_opts, device,
-                                               block=block, check_pack=grouped and not pack_checked,
+                                               block=block,
+                                               check_pack=grouped and bits_here not in pack_checked,
                                                eval_name=eval_name)
-                pack_checked = pack_checked or grouped
+                if grouped:
+                    pack_checked.add(bits_here)
                 g["tokens"] = cnt
                 g["shared_hessian"] = owner != b
                 for suffix, t in parts.items():
@@ -509,6 +526,28 @@ def run_gptq(label, specs, mapping, run_pass, writer, kitchen, grouped_opts, dev
                              + (f"  damp {g['damp']:.3g}" if g["damp"] != damp else ""))
                 done[b] = {"records": rec}
                 gptq_recs[b] = g
+                for ab in (alt_bits or {}).get(b, ()):
+                    if not grouped or ab == bits_here or alt_sink is None:
+                        continue
+                    sp_a = dict(sp, bits=ab, format=BITS_FORMAT[ab], format_name=BITS_FORMAT[ab])
+                    if ab not in verified_bits:
+                        ok, rel = verify_grouped_decoder(
+                            src, sp_a, kitchen, grouped_opts["scale_dtype"], grouped_opts.get("codebook", True),
+                            grouped_opts.get("scale_search", True), device)
+                        if not ok:
+                            raise RuntimeError(f"GPTQ: {ab}-bit decoder disagrees with comfy-kitchen "
+                                               f"(rel {rel:.2e}); use method=rtn.")
+                        verified_bits.add(ab)
+                    pa, ga = gptq_quantize_layer(src, sp_a, prep, h_eval, kitchen, grouped_opts, device,
+                                                 block=block, check_pack=ab not in pack_checked,
+                                                 eval_name=eval_name)
+                    pack_checked.add(ab)
+                    ga["tokens"] = cnt
+                    ga["shared_hessian"] = owner != b
+                    alt_sink(b, ab, pa, ga)
+                    logging.info(f"  [gptq] {b} @W{ab}  out-err rtn {ga['out_rel_rtn']:.4f} -> "
+                                 f"{ga['out_rel_gptq']:.4f}" + ("  KEPT RTN" if ga["method"] != "gptq" else ""))
+                    del pa
                 n_pass += 1
                 pbar.update(1)
                 del src, parts

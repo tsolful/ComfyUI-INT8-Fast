@@ -86,8 +86,9 @@ try:
     from .int8_lora import INT8GroupedLora
     from .int8_save import INT8ModelSave
     from .int4_mixed_convert import INT4W4A4MixedSave
-    from .w4a8_codebook_convert import W4A8CodebookSave, W6A8Save, VideoGPTQSave
+    from .w4a8_codebook_convert import W4A8CodebookSave, W6A8Save, W5A8Save, W3A8Save, VideoGPTQSave
     from .te_quant_convert import TextEncoderQuantSave
+    from .mixed_auto_convert import AutoMixedPrecisionSave
 
     NODE_CLASS_MAPPINGS = {
         "OTUNetLoaderW8A8": UNetLoaderINTW8A8,
@@ -97,7 +98,10 @@ try:
         "INT4W4A4MixedSave": INT4W4A4MixedSave,
         "W4A8CodebookSave": W4A8CodebookSave,
         "W6A8Save": W6A8Save,
+        "W5A8Save": W5A8Save,
+        "W3A8Save": W3A8Save,
         "VideoGPTQSave": VideoGPTQSave,
+        "AutoMixedPrecisionSave": AutoMixedPrecisionSave,
         "TextEncoderQuantSave": TextEncoderQuantSave,
     }
 
@@ -109,13 +113,24 @@ try:
         "INT4W4A4MixedSave": "Convert INT4 W4A4 + 20% INT8 Mixed (Native)",
         "W4A8CodebookSave": "Convert W4A8 Codebook (Kitchen)",
         "W6A8Save": "Convert W6A8 (Kitchen)",
-        "VideoGPTQSave": "Convert Video GPTQ W4A8 / W6A8 (Experimental)",
+        "W5A8Save": "Convert W5A8 (Kitchen)",
+        "W3A8Save": "Convert W3A8 Codebook (Kitchen)",
+        "VideoGPTQSave": "Convert Video GPTQ W3/W4/W5/W6 A8 (Experimental)",
+        "AutoMixedPrecisionSave": "Convert Auto Mixed W3-W6 (Experimental)",
         "TextEncoderQuantSave": "Convert Text Encoder / LLM (INT8 / W4A8 / W6A8 ConvRot)",
     }
 except ImportError as e:
     logging.error(f"Int88: Failed to import nodes: {e}")
     NODE_CLASS_MAPPINGS = {}
     NODE_DISPLAY_NAME_MAPPINGS = {}
+
+# Experimental Qwen4-MoE text encoder loader (separate: needs a recent ComfyUI with MoEExperts / Qwen3.5 blocks)
+try:
+    from .qwen4_te import Qwen4MoETextEncoderLoader
+    NODE_CLASS_MAPPINGS["Qwen4MoETextEncoderLoader"] = Qwen4MoETextEncoderLoader
+    NODE_DISPLAY_NAME_MAPPINGS["Qwen4MoETextEncoderLoader"] = "Load Qwen4 MoE Text Encoder (Experimental)"
+except Exception as e:
+    logging.warning(f"INT8 Fast: Qwen4 MoE text encoder loader unavailable: {e}")
 
 WEB_DIRECTORY = "./js"
 

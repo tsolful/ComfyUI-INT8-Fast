@@ -17,6 +17,7 @@ from .int8_quant import Int8TensorwiseOps
 # Used only by the W4A8/W6A8/Video converters when int8_keep_layers is on.
 MODEL_TYPE_INT8_KEEP = {
     "minimax h3": ['token_refiner'],
+    "minimax h3 image": ['token_refiner'],
     "moss image": ['text_embedder'],
 }
 
@@ -72,6 +73,16 @@ MODEL_TYPE_EXCLUSIONS = {
         'video_patch_proj', 'audio_patch_proj', 'condition_proj',
         'time_embedder', 'token_refiner', 'adaln_proj',
         'final_layer', 'rope', 'adaln_t_table',
+    ],
+    "minimax h3 image": [
+        # MiniMax-H3-Image (pruned, 6-step PDD). Mirrors Comfy-Org/Kijai's
+        # minimax_h3_image_pruned_int8_convrot (header-verified): only
+        # blocks.N.attn.qkv_proj/out_proj and mlp.fc1/fc2 are quantized (200
+        # layers). Kept: token refiner, condition projection, fp16 AdaLN
+        # curve projections + table, fp32 video_patch_proj / final_layer
+        # (PDD output heads), rope, norms.
+        'video_patch_proj', 'condition_proj', 'token_refiner', 'adaln_proj',
+        'final_layer', 'rope', 'adaln_t_table', 'time_embedder',
     ],
     "flux3 klein": [
         # FLUX.3 Image Klein, base and _sd_ (step-distilled flow-map) variants
@@ -130,7 +141,7 @@ class UNetLoaderINTW8A8:
             "required": {
                 "unet_name": (folder_paths.get_filename_list("diffusion_models"),),
                 "weight_dtype": (["default", "fp16", "bf16", "fp32"], {"tooltip": "INT8 compute dtype. Default follows the model dtype, but uses fp16 for RTX 20/T4 sm75 GPUs and fp32 for GTX 16/unknown sm75 GPUs. Manual values force that dtype."}),
-                "model_type": (["flux2", "flux3 klein", "z-image", "ideogram4", "chroma", "krea2", "wan", "ltx2", "minimax h3", "ming image 0.1 design", "moss image", "qwen", "ernie", "anima", "hidream o1", "boogu"], {"tooltip": "Only used for on the fly quantization, to filter sensitive layers."}),
+                "model_type": (["flux2", "flux3 klein", "z-image", "ideogram4", "chroma", "krea2", "wan", "ltx2", "minimax h3", "minimax h3 image", "ming image 0.1 design", "moss image", "qwen", "ernie", "anima", "hidream o1", "boogu"], {"tooltip": "Only used for on the fly quantization, to filter sensitive layers."}),
                 "on_the_fly_quantization": ("BOOLEAN", {"default": False, "tooltip": "Quantize a higher precision model to INT8. If the selected model is already INT8 keep unchecked."}),
                 "enable_convrot": ("BOOLEAN", {"default": True, "tooltip": "Enable ConvRot for better quantization. ~1.1x slower, but near-GGUF_Q8 quality."}),
                 "lora_mode": (["None", "Stochastic", "Dynamic"], {"default": "None", "tooltip": "None bakes LoRA patches with normal rounding which is the default behavior. Stochastic bakes with stochastic INT8 rounding, which can occasionally be closer to the BF16+lora baseline. Dynamic applies LoRA at inference time, which is slow and only works for conventional lora."}),
