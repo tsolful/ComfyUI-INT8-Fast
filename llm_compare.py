@@ -91,10 +91,12 @@ class LLMQuantCompare:
             "texts": ("STRING", {"multiline": True, "default": "", "tooltip": "Evaluation texts, separated by a line containing only ---. Use text that was NOT in the calibration set for a fair test."}),
             "corpus_file": ("STRING", {"default": "", "tooltip": "Optional UTF-8 text file; split into ~1500-token chunks."}),
             "corpus_chunks": ("INT", {"default": 8, "min": 0, "max": 256}),
+        }, "optional": {
+            "chat_template": ("BOOLEAN", {"default": False, "tooltip": "False = raw text (standard perplexity). True = each text wrapped in the model's chat turn, as CLIP Text Encode does."}),
         }}
 
     @torch.no_grad()
-    def compare(self, clip_reference, clip_quantized, texts, corpus_file="", corpus_chunks=8):
+    def compare(self, clip_reference, clip_quantized, texts, corpus_file="", corpus_chunks=8, chat_template=False):
         items = _texts(texts, corpus_file, int(corpus_chunks))
         if not items:
             raise RuntimeError("LLM compare: no texts (fill 'texts' or 'corpus_file').")
@@ -103,7 +105,7 @@ class LLMQuantCompare:
         # pass 1: reference
         ref = []
         for i, t in enumerate(items):
-            tok = clip_reference.tokenize(t)
+            tok = clip_reference.tokenize(t) if chat_template else clip_reference.tokenize(t, skip_template=True)
             ids = _ids(tok)
             h = clip_reference.encode_from_tokens(tok)[0].float().cpu()      # [S, H]
             lp = _logprobs(_head(clip_reference), h, device).half().cpu()
@@ -150,7 +152,7 @@ class LLMQuantCompare:
         ppl_r = math.exp(nll_r / max(n_pred, 1))
         ppl_q = math.exp(nll_q / max(n_pred, 1))
         lines = [
-            f"Texts: {len(items)}, predicted tokens: {n_pred}",
+            f"Texts: {len(items)}, predicted tokens: {n_pred}, {'chat template' if chat_template else 'raw text'}",
             f"Perplexity  reference {ppl_r:.4f}   quantized {ppl_q:.4f}   delta {100 * (ppl_q / ppl_r - 1):+.2f}%",
             f"KL(ref||quant) mean {kl_sum / max(n_pred, 1):.5f} nats/token   worst position {worst_kl:.4f}",
             f"Top-1 next-token agreement {100.0 * agree / max(n_pred, 1):.2f}%",
