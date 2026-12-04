@@ -39,8 +39,15 @@ import comfy.utils
 import folder_paths
 from comfy import sd1_clip
 from comfy.ldm.modules.attention import optimized_attention_for_device
-from comfy.text_encoders.llama import MLP, RMSNorm, BaseLlama, moe_experts_forward, precompute_freqs_cis
-from comfy.text_encoders.qwen35 import GatedAttention, GatedDeltaNet, Qwen35Tokenizer
+from comfy.text_encoders.llama import (MLP, RMSNorm, BaseLlama, BaseGenerate, generate_dtype, moe_experts_forward,
+                                       penalty_active, precompute_freqs_cis)
+from comfy.text_encoders.qwen35 import (GatedAttention, GatedDeltaNet, Qwen35ImageTokenizer, Qwen35VisionModel,
+                                        apply_partial_rope, torch_chunk_gated_delta_rule)
+try:
+    from comfy.text_encoders.token_stream import report_generated_tokens
+except Exception:  # older ComfyUI
+    def report_generated_tokens(ids):
+        return None
 import comfy.text_encoders.qwen_vl
 
 from .grouped_quant import shard_paths
@@ -102,6 +109,20 @@ class Qwen4MoeConfig:
     intermediate_size: int = 512
     transformer_type: str = "qwen4_moe"
     stop_tokens: list = field(default_factory=lambda: [248044, 248046])
+    lm_head: bool = True
+    vision: bool = False
+    image_token_id: int = 248056
+    video_token_id: int = 248057
+
+
+# Qwen4MoeVisionConfig (config.json vision_config) — the same tower as ComfyUI's Qwen3.5-9B/27B one:
+# axial 2D RoPE on half the head dim per axis, bilinear (align_corners) learned position grid,
+# LayerNorm -> 2x2 patch merger (no post-shuffle norm), GELU-tanh MLP, bidirectional attention per frame.
+QWEN4_VISION = dict(hidden_size=1152, num_heads=16, intermediate_size=4304, depth=27, patch_size=16,
+                    temporal_patch_size=2, in_channels=3, spatial_merge_size=2, num_position_embeddings=2304,
+                    out_hidden_size=2048)
+# preprocessor_config.json: shortest_edge / longest_edge are pixel-count bounds
+QWEN4_IMAGE_MIN_PIXELS, QWEN4_IMAGE_MAX_PIXELS = 65536, 16777216
 
 
 # ---------------------------------------------------------------- norms
@@ -136,6 +157,47 @@ class Qwen4GatedDeltaNet(GatedDeltaNet):
         super().__init__(config, device=device, dtype=dtype, ops=ops)
         if (config.output_gate_type or config.mlp_activation) == "sigmoid":
             self.norm = SigmoidRMSNormGated(self.value_head_dim, eps=config.rms_norm_eps, device=device, dtype=dtype)
+
+    def forward_cached(self, x, c):
+        """Generation: carries the conv state and the recurrent (delta-rule) state in dict c."""
+        b, s, _ = x.shape
+        proj = self.in_proj_qkv(x)
+        z = self.in_proj_z(x)
+        beta = self.in_proj_b(x).sigmoid()
+        a = self.in_proj_a(x)
+        k = self.conv_kernel_size
+        mixed = proj.transpose(1, 2)                                   # [B, C, S]
+        prev = c.get("conv")
+        if prev is None:
+            prev = mixed.new_zeros(b, mixed.shape[1], k - 1)
+        full = torch.cat([prev.to(mixed.dtype), mixed], dim=-1)
+        c["conv"] = full[..., -(k - 1):].detach()
+        mixed = F.silu(self.conv1d(full)[..., k - 1:k - 1 + s]).transpose(1, 2)
+        q, kk, v = mixed.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        g_decay = -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
+        dt_bias = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
+        g = g_decay * F.softplus(a.float() + dt_bias)                  # [B, S, Hv]
+        q = q.reshape(b, s, self.num_key_heads, self.key_head_dim)
+        kk = kk.reshape(b, s, self.num_key_heads, self.key_head_dim)
+        v = v.reshape(b, s, self.num_value_heads, self.value_head_dim)
+        if self.num_value_heads != self.num_key_heads:
+            rep = self.num_value_heads // self.num_key_heads
+            q, kk = q.repeat_interleave(rep, dim=2), kk.repeat_interleave(rep, dim=2)
+        state = c.get("rec")
+        if s == 1 and state is not None:
+            qn = F.normalize(q[:, 0].float(), dim=-1) * (self.key_head_dim ** -0.5)   # [B, H, dk]
+            kn = F.normalize(kk[:, 0].float(), dim=-1)
+            state = state * g[:, 0].exp()[..., None, None]                            # [B, H, dk, dv]
+            kv_mem = (state * kn[..., None]).sum(-2)
+            delta = (v[:, 0].float() - kv_mem) * beta[:, 0].float()[..., None]
+            state = state + kn[..., None] * delta[..., None, :]
+            core = (state * qn[..., None]).sum(-2)[:, None].to(x.dtype)               # [B, 1, H, dv]
+        else:
+            core, state = torch_chunk_gated_delta_rule(q, kk, v, g=g, beta=beta, initial_state=state,
+                                                       output_final_state=True)
+        c["rec"] = state
+        core = self.norm(core.reshape(-1, self.value_head_dim), z.reshape(-1, self.value_head_dim))
+        return self.out_proj(core.reshape(b, s, -1))
 
 
 def _rope_cos_sin(positions, dim, theta, device):
@@ -208,6 +270,35 @@ class Qwen4Attention(GatedAttention):
     def __init__(self, config, device=None, dtype=None, ops=None):
         super().__init__(config, device=device, dtype=dtype, ops=ops)
         self.indexer = Qwen4QSAIndexer(config, device=device, dtype=dtype, ops=ops)
+        self._warned_long = False
+
+    def forward_cached(self, x, freqs_cis, mask, c):
+        """Generation: plain concatenating KV cache in dict c (SDPA)."""
+        b, s, _ = x.shape
+        qg = self.q_proj(x).view(b, s, self.num_heads, self.head_dim * 2)
+        xq, gate = qg[..., :self.head_dim], qg[..., self.head_dim:]
+        gate = gate.reshape(b, s, -1)
+        xk = self.k_proj(x).view(b, s, self.num_kv_heads, self.head_dim)
+        xv = self.v_proj(x).view(b, s, self.num_kv_heads, self.head_dim)
+        xq = self.q_norm(xq).transpose(1, 2)
+        xk = self.k_norm(xk).transpose(1, 2)
+        xv = xv.transpose(1, 2)
+        xq, xk = apply_partial_rope(xq, xk, freqs_cis, self.rotary_dim)
+        if "k" in c:
+            xk = torch.cat([c["k"], xk.to(c["k"].dtype)], dim=2)
+            xv = torch.cat([c["v"], xv.to(c["v"].dtype)], dim=2)
+        c["k"], c["v"] = xk, xv
+        if xk.shape[2] > self.indexer.budget and not self._warned_long:
+            logging.warning("Qwen4 generate: context longer than the QSA budget — sparse token selection is not "
+                            "applied during generation (dense attention, approximate).")
+            self._warned_long = True
+        k, v = xk.to(xq.dtype), xv.to(xq.dtype)
+        if self.num_kv_heads != self.num_heads:
+            rep = self.num_heads // self.num_kv_heads
+            k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+        out = F.scaled_dot_product_attention(xq, k, v, attn_mask=mask.to(xq.dtype) if mask is not None else None)
+        out = out.transpose(1, 2).reshape(b, s, -1) * gate.sigmoid()
+        return self.o_proj(out)
 
 
 # ---------------------------------------------------------------- MoE
@@ -389,8 +480,10 @@ class Qwen4NGramEmbedding(nn.Module):
             blocks.append(torch.remainder(mixed.unsqueeze(-1), sizes[a:bnd].view(1, 1, -1)) + offs[a:bnd].view(1, 1, -1))
         return torch.cat(blocks, dim=-1)[:, -ids.shape[1]:]
 
-    def forward(self, input_ids, out_dtype=None):
+    def forward(self, input_ids, out_dtype=None, last=None):
         idx = self.ngram_ids(input_ids)                     # [B, S, heads]
+        if last is not None:
+            idx = idx[:, -last:]                            # history given: only the new positions
         flat = idx.reshape(-1)
         shard, local = flat // self.rows, flat % self.rows
         out = None
@@ -423,8 +516,9 @@ class Qwen4PLE(nn.Module):
         self.conv1d = ops.Conv1d(hc_hidden, hc_hidden, kernel_size=config.ple_conv_kernel_size, groups=hc_hidden,
                                  dilation=config.ngram_size, bias=False, device=device, dtype=dtype)
 
-    def forward(self, h, input_ids, conv_mask=None):
-        emb = self.ple_embedding(input_ids).to(h.dtype)
+    def forward(self, h, input_ids, conv_mask=None, cache=None):
+        s = h.shape[1]
+        emb = self.ple_embedding(input_ids, last=s if input_ids.shape[1] != s else None).to(h.dtype)
         key = self.norm_key(self.key_proj(emb)).unflatten(-1, (self.hc, self.hidden))
         value = self.value_proj(emb)
         query = self.norm_query(h).unflatten(-1, (self.hc, self.hidden))
@@ -436,7 +530,15 @@ class Qwen4PLE(nn.Module):
         if conv_mask is not None:
             m = conv_mask[:, :, None].to(gated.dtype)
             gated, gated_normed = gated * m, gated_normed * m
-        c = F.pad(gated_normed.transpose(1, 2), (self.state_len, 0))
+        cur = gated_normed.transpose(1, 2)
+        if cache is not None:
+            prev = cache.get("ple_conv")
+            if prev is None:
+                prev = cur.new_zeros(cur.shape[0], cur.shape[1], self.state_len)
+            c = torch.cat([prev.to(cur.dtype), cur], dim=-1)
+            cache["ple_conv"] = c[..., -self.state_len:].detach()
+        else:
+            c = F.pad(cur, (self.state_len, 0))
         c = F.silu(self.conv1d(c)).transpose(1, 2)
         return gated + c
 
@@ -458,13 +560,18 @@ class Qwen4DecoderLayer(nn.Module):
         self.mlp_hyper_connection = Qwen4GatedResidual(config, device=device, dtype=dtype, ops=ops)
 
     def forward(self, x, attention_mask=None, freqs_cis=None, optimized_attention=None, input_ids=None,
-                conv_mask=None, positions=None):
+                conv_mask=None, positions=None, cache=None):
         if self.ple is not None:
             if input_ids is None:
                 raise RuntimeError("Qwen4 PLE needs the token ids (encode through the Qwen4 text encoder wrapper).")
-            x = x + self.ple(x, input_ids, conv_mask)
+            x = x + self.ple(x, input_ids, conv_mask, cache=cache)
         h, hyper, inject = self.attn_hyper_connection(x)
-        if self.layer_type == "linear_attention":
+        if cache is not None:
+            if self.layer_type == "linear_attention":
+                h = self.linear_attn.forward_cached(h, cache)
+            else:
+                h = self.self_attn.forward_cached(h, freqs_cis, attention_mask, cache)
+        elif self.layer_type == "linear_attention":
             if conv_mask is not None:
                 h = h * conv_mask[:, :, None].to(h.dtype)
             h, _ = self.linear_attn(h)
@@ -490,16 +597,29 @@ class Qwen4Transformer(nn.Module):
         self.layers = nn.ModuleList([Qwen4DecoderLayer(config, i, device=device, dtype=dtype, ops=ops)
                                      for i in range(config.num_hidden_layers)])
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False, device=device, dtype=dtype, ops=ops)
+        if config.lm_head:
+            self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None,
-                final_layer_norm_intermediate=True, dtype=None, embeds_info=[], input_ids=None, **kwargs):
+                final_layer_norm_intermediate=True, dtype=None, embeds_info=[], input_ids=None, cache=None,
+                pos_offset=0, position_ids=None, **kwargs):
         if embeds is None:
             input_ids = x if input_ids is None else input_ids
             embeds = self.embed_tokens(x, out_dtype=dtype)
         h = embeds
         b, s, _ = h.shape
         cfg = self.config
-        position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, s, h.device)
+        if cache is not None:
+            # generation: the PLE n-grams need the whole token history
+            if input_ids is not None:
+                hist = cache.get("ids")
+                cache["ids"] = input_ids if hist is None else torch.cat([hist, input_ids.to(hist.device)], dim=1)
+                input_ids = cache["ids"]
+            if position_ids is None:
+                position_ids = torch.arange(pos_offset, pos_offset + s, device=h.device).unsqueeze(0)
+            attention_mask = None
+        else:
+            position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, s, h.device)
         if position_ids is None:
             position_ids = torch.arange(s, device=h.device).unsqueeze(0)
         rotary_dim = int(cfg.head_dim * cfg.partial_rotary_factor)
@@ -525,13 +645,14 @@ class Qwen4Transformer(nn.Module):
         h = h.repeat(1, 1, cfg.hc_count)
         for i, layer in enumerate(self.layers):
             h = layer(h, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=optimized_attention,
-                      input_ids=input_ids, conv_mask=conv_mask, positions=positions)
+                      input_ids=input_ids, conv_mask=conv_mask, positions=positions,
+                      cache=cache["layers"][i] if cache is not None else None)
             if i == intermediate_output:
                 intermediate = self.hyper_connection_mixer(h)  # streams -> hidden, like the final output
         return self.hyper_connection_mixer(h), intermediate
 
 
-class Qwen4LM(BaseLlama, nn.Module):
+class Qwen4LM(BaseLlama, BaseGenerate, nn.Module):
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
         config = Qwen4MoeConfig(**{k: v for k, v in config_dict.items() if k in Qwen4MoeConfig.__dataclass_fields__})
@@ -539,11 +660,87 @@ class Qwen4LM(BaseLlama, nn.Module):
         self.model = Qwen4Transformer(config, device=device, dtype=dtype, ops=operations)
         self.dtype = dtype
         self.ple_input_ids = None
+        self.visual = None
+        if config.vision:
+            self.visual = Qwen35VisionModel(dict(QWEN4_VISION, out_hidden_size=config.hidden_size),
+                                            device=device, dtype=dtype, ops=operations)
+
+    def preprocess_embed(self, embed, device):
+        if self.visual is None:
+            return None, None
+        if embed["type"] == "image":
+            image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(
+                embed["data"], min_pixels=QWEN4_IMAGE_MIN_PIXELS, max_pixels=QWEN4_IMAGE_MAX_PIXELS, patch_size=16,
+                image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
+            return self.visual(image.to(device, dtype=torch.float32), grid), grid
+        if embed["type"] == "video":
+            height, width = embed["size"]
+            video, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_video(
+                embed["data"], height, width, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
+            return self.visual(video.to(device, dtype=torch.float32), grid), grid
+        return None, None
 
     def get_dynamic_vram__units(self):
         # the n-gram shards and the token table go last: their rows are gathered from the host
         late = [m for m in self.model.modules() if isinstance(m, Qwen4NGramEmbedding)] + [self.model.embed_tokens]
         return [], late
+
+    @torch.no_grad()
+    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
+                 min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, presence_penalty=0.0,
+                 position_ids=None, **kwargs):
+        """Text generation for ComfyUI's Generate Text node: prefill + token-by-token decode with
+        simple per-layer caches (KV, DeltaNet conv/recurrent state, PLE n-gram history/conv)."""
+        model = self.model
+        if getattr(model, "lm_head", None) is None:
+            raise RuntimeError("Qwen4: this file has no lm_head — generation needs it (load the full checkpoint).")
+        device = embeds.device
+        dtype = generate_dtype(device)
+        if embeds.ndim == 2:
+            embeds = embeds.unsqueeze(0)
+        embeds = embeds.to(dtype)
+        ids = self.ple_input_ids
+        if ids is None or tuple(ids.shape) != tuple(embeds.shape[:2]):
+            raise RuntimeError("Qwen4 generate: token ids do not line up with the embeddings.")
+        ids = ids.to(device)
+        stop = list(stop_tokens) if stop_tokens is not None else list(model.config.stop_tokens)
+        generator = torch.Generator(device=device).manual_seed(int(seed)) if do_sample and seed is not None else None
+        cache = {"layers": [dict() for _ in model.layers], "ids": None}
+        penalty_mask = None
+        if penalty_active(repetition_penalty, presence_penalty):
+            penalty_mask = torch.zeros((model.config.vocab_size,), dtype=torch.bool, device=device)
+        out_ids = []
+        pbar = comfy.utils.ProgressBar(max_length)
+        if position_ids is not None:
+            position_ids = position_ids.to(device=device, dtype=torch.long)
+            pos = int(position_ids.max()) + 1   # MRoPE: decode continues after the largest position (t = h = w)
+        else:
+            pos = embeds.shape[1]
+        x, _ = model(None, embeds=embeds, input_ids=ids, cache=cache, pos_offset=0, position_ids=position_ids)
+        for _ in range(max_length):
+            logits = model.lm_head(x[:, -1:]).float()[:, -1]
+            if penalty_mask is not None and logits.shape[-1] != penalty_mask.shape[0]:
+                penalty_mask = torch.zeros((logits.shape[-1],), dtype=torch.bool, device=device)
+            tok = self.sample_token(logits, temperature, top_k, top_p, min_p, repetition_penalty, [], generator,
+                                    do_sample=do_sample, presence_penalty=presence_penalty, penalty_mask=penalty_mask)
+            tid = int(tok.reshape(-1)[0].item())
+            out_ids.append(tid)
+            if penalty_mask is not None:
+                penalty_mask[tid] = True
+            report_generated_tokens(out_ids)
+            pbar.update(1)
+            if tid in stop:
+                break
+            t = torch.tensor([[tid]], device=device, dtype=torch.long)
+            emb = model.embed_tokens
+            w = getattr(emb, "weight", None)
+            if hasattr(emb, "host_rows") and (w is None or w.device.type != device.type):
+                e = emb.host_rows(t, out_dtype=dtype)
+            else:
+                e = emb(t, out_dtype=dtype)
+            x, _ = model(None, embeds=e.to(dtype), input_ids=t, cache=cache, pos_offset=pos)
+            pos += 1
+        return out_ids
 
     def forward(self, x, attention_mask=None, embeds=None, **kwargs):
         ids = kwargs.pop("input_ids", None)
@@ -555,21 +752,46 @@ class Qwen4LM(BaseLlama, nn.Module):
 
 # ---------------------------------------------------------------- ComfyUI wrappers
 
-class Qwen4Tokenizer(sd1_clip.SD1Tokenizer):
-    # Qwen4 uses the Qwen3.5 BPE vocabulary (README-tokenizer.md); the reference tokenizer only
-    # differs for control tokens typed inside user text.
+class Qwen4Tokenizer(Qwen35ImageTokenizer):
+    # Qwen4 uses the Qwen3.5 BPE vocabulary (README-tokenizer.md); the reference tokenizer only differs
+    # for control tokens typed inside user text. The Qwen3.5 image tokenizer inserts the image / video
+    # embeds at the <|image_pad|> / <|video_pad|> placeholders; only the chat template is Qwen4's own.
     def __init__(self, embedding_directory=None, tokenizer_data={}):
-        tok = lambda *a, **kw: Qwen35Tokenizer(*a, **kw, embedding_size=2048, embedding_key="qwen4")
-        super().__init__(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, name="qwen4",
-                         tokenizer=tok)
+        super().__init__(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, model_type="qwen4")
         self.llama_template = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
 
-    def tokenize_with_weights(self, text, return_word_ids=False, llama_template=None, **kwargs):
-        if text.startswith("<|im_start|>") or kwargs.get("skip_template", False):
-            llama_text = text
-        else:
-            llama_text = (llama_template or self.llama_template).format(text)
-        return super().tokenize_with_weights(llama_text, return_word_ids=return_word_ids, disable_weights=True, **kwargs)
+    def tokenize_with_weights(self, text, return_word_ids=False, llama_template=None, images=[], videos=[], **kwargs):
+        image = kwargs.get("image", None)
+        if image is not None and len(images) == 0:
+            images = [image[i:i + 1] for i in range(image.shape[0])]
+        video = kwargs.get("video", None)
+        if video is not None and len(videos) == 0:
+            videos = [video]
+        if kwargs.get("audio") is not None:
+            logging.warning("Qwen4: audio input is ignored.")
+        if text.startswith("<|im_start|>") or kwargs.get("skip_template", False) or llama_template is not None:
+            return super().tokenize_with_weights(text, return_word_ids=return_word_ids, llama_template=llama_template,
+                                                 images=images, videos=videos, **kwargs)
+        vision = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
+        for v in videos:
+            vision += self.video_embeds(v, kwargs.get("fps", 24))[0]
+        if "thinking" in kwargs:
+            # Generate Text node: Qwen4 chat template (tokenizer-compat/chat_template.jinja)
+            effort = kwargs.get("reasoning_effort") or ("high" if kwargs.get("thinking") else "off")
+            llama_text = f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"
+            system_prompt = (kwargs.get("system_prompt") or "").strip()
+            if system_prompt:
+                llama_text += f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
+            llama_text += f"<|im_start|>user\n{vision}{text}<|im_end|>\n<|im_start|>assistant\n<think>"
+            if effort == "off":
+                llama_text += "</think>"
+        else:  # CLIP Text Encode / GPTQ calibration (unchanged plain chat turn)
+            llama_text = f"<|im_start|>user\n{vision}{text}<|im_end|>\n<|im_start|>assistant\n"
+        for k in ("thinking", "system_prompt", "reasoning_effort", "image", "video", "audio", "skip_template"):
+            kwargs.pop(k, None)
+        # skip_template: the text is complete; the parent only swaps the placeholders for the embeds
+        return super().tokenize_with_weights(llama_text, return_word_ids=return_word_ids, images=images,
+                                             videos=videos, skip_template=True, **kwargs)
 
 
 class Qwen4ClipModel(sd1_clip.SDClipModel):
@@ -582,15 +804,34 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
 
     def process_tokens(self, tokens, device):
         out = super().process_tokens(tokens, device)
-        pad = self.special_tokens.get("pad", 248044)
-        ids = [[int(y) if isinstance(y, numbers.Integral) else pad for y in x] for x in tokens]
-        if len({len(r) for r in ids}) == 1 and len(ids[0]) == out[0].shape[1]:
-            self.transformer.ple_input_ids = torch.tensor(ids, dtype=torch.long)
+        embeds, embeds_info = out[0], out[3]
+        cfg = self.transformer.model.config
+        rows = []
+        for x in tokens:
+            ids = [int(y) for y in x if isinstance(y, numbers.Integral)]
+            for info in (embeds_info if len(tokens) == 1 else []):
+                # the PLE n-grams see an image / video span as its placeholder token, as in HF
+                tid = cfg.video_token_id if info.get("type") == "video" else cfg.image_token_id
+                ids[info["index"]:info["index"]] = [tid] * int(info["size"])
+            rows.append(ids)
+        if len({len(r) for r in rows}) == 1 and len(rows[0]) == embeds.shape[1]:
+            self.transformer.ple_input_ids = torch.tensor(rows, dtype=torch.long)
         else:
             self.transformer.ple_input_ids = None
-            logging.warning("Qwen4: token ids do not line up with the embeddings (image embeds?) — PLE disabled "
-                            "for this batch; the output will be approximate.")
+            logging.warning("Qwen4: token ids do not line up with the embeddings — PLE disabled for this batch; "
+                            "the output will be approximate.")
         return out
+
+    def generate(self, tokens, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
+                 presence_penalty=0.0, mtp=True):
+        if isinstance(tokens, dict):
+            tokens = next(iter(tokens.values()))
+        tokens_only = [[t[0] for t in b] for b in tokens]
+        embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
+        position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
+        return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p,
+                                         repetition_penalty, seed, presence_penalty=presence_penalty,
+                                         position_ids=position_ids)
 
 
 def te(dtype_llama=None, quantization_metadata=None, config={}):
@@ -618,7 +859,11 @@ def convert_state_dict(sd):
     for k, v in sd.items():
         if k.startswith("model.language_model."):
             nk = "model." + k[len("model.language_model."):]
-        elif k.startswith(("model.visual.", "visual.", "mtp.", "model.mtp.", "lm_head.", "model.lm_head.")):
+        elif k.startswith("lm_head."):
+            nk = "model." + k                      # generation needs the head
+        elif k.startswith("model.visual."):
+            nk = k[len("model."):]                 # Qwen4LM.visual
+        elif k.startswith(("mtp.", "model.mtp.")):
             continue
         else:
             nk = k
@@ -642,6 +887,8 @@ def detect_config(sd):
         shards = [k for k in sd if re.match(r"model\.layers\.\d+\.ple\.ple_embedding\.ngram_embedding\.shard_\d+\.weight$", k)]
         if shards:
             cfg["split_ngram_parts"] = len({k for k in shards if k.startswith(f"model.layers.{cfg['ple_layer_ids'][0] - 1}.")})
+    cfg["lm_head"] = "model.lm_head.weight" in sd
+    cfg["vision"] = "visual.patch_embed.proj.weight" in sd
     emb = sd.get("model.embed_tokens.weight")
     if emb is not None:
         cfg["vocab_size"], cfg["hidden_size"] = int(emb.shape[0]), int(emb.shape[1])
