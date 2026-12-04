@@ -266,6 +266,9 @@ class Qwen4QSAIndexer(nn.Module):
         return sel.unsqueeze(1)
 
 
+_WARNED = {}
+
+
 class Qwen4Attention(GatedAttention):
     def __init__(self, config, device=None, dtype=None, ops=None):
         super().__init__(config, device=device, dtype=dtype, ops=ops)
@@ -288,10 +291,11 @@ class Qwen4Attention(GatedAttention):
             xk = torch.cat([c["k"], xk.to(c["k"].dtype)], dim=2)
             xv = torch.cat([c["v"], xv.to(c["v"].dtype)], dim=2)
         c["k"], c["v"] = xk, xv
-        if xk.shape[2] > self.indexer.budget and not self._warned_long:
-            logging.warning("Qwen4 generate: context longer than the QSA budget — sparse token selection is not "
-                            "applied during generation (dense attention, approximate).")
-            self._warned_long = True
+        if xk.shape[2] > self.indexer.budget and not c.get("_warned_long") and not _WARNED.get("qsa"):
+            logging.warning(f"Qwen4 generate: {xk.shape[2]} tokens of context > QSA budget {self.indexer.budget} — "
+                            "sparse token selection is not applied during generation (dense attention, approximate).")
+            _WARNED["qsa"] = True
+        c["_warned_long"] = True
         k, v = xk.to(xq.dtype), xv.to(xq.dtype)
         if self.num_kv_heads != self.num_heads:
             rep = self.num_heads // self.num_kv_heads
@@ -706,6 +710,7 @@ class Qwen4LM(BaseLlama, BaseGenerate, nn.Module):
         stop = list(stop_tokens) if stop_tokens is not None else list(model.config.stop_tokens)
         generator = torch.Generator(device=device).manual_seed(int(seed)) if do_sample and seed is not None else None
         cache = {"layers": [dict() for _ in model.layers], "ids": None}
+        _WARNED.clear()
         penalty_mask = None
         if penalty_active(repetition_penalty, presence_penalty):
             penalty_mask = torch.zeros((model.config.vocab_size,), dtype=torch.bool, device=device)

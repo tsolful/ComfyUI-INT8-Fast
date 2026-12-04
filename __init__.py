@@ -124,6 +124,13 @@ except ImportError as e:
     NODE_CLASS_MAPPINGS = {}
     NODE_DISPLAY_NAME_MAPPINGS = {}
 
+try:
+    from .llm_compare import LLMQuantCompare
+    NODE_CLASS_MAPPINGS["LLMQuantCompare"] = LLMQuantCompare
+    NODE_DISPLAY_NAME_MAPPINGS["LLMQuantCompare"] = "Compare LLM / Text Encoder: bf16 vs Quantized"
+except Exception as e:
+    logging.warning(f"INT8 Fast: LLM compare node unavailable: {e}")
+
 # Experimental Qwen4-MoE text encoder loader (separate: needs a recent ComfyUI with MoEExperts / Qwen3.5 blocks)
 try:
     from .qwen4_te import Qwen4MoETextEncoderLoader
