@@ -652,17 +652,32 @@ class Qwen4Transformer(nn.Module):
             mask = causal if mask is None else mask + causal
         optimized_attention = optimized_attention_for_device(h.device, mask=mask is not None, small_input=True)
 
-        if intermediate_output is not None and not isinstance(intermediate_output, (list, str)) and intermediate_output < 0:
+        # intermediate_output like Llama2_: an int (that layer's output), a list of layer indices or "all"
+        # (hidden state entering each listed layer, index n = final output) -> [B, n_layers, S, H]
+        all_hidden, only = None, None
+        if isinstance(intermediate_output, list):
+            all_hidden, only = [], set(intermediate_output)
+            intermediate_output = None
+        elif intermediate_output == "all":
+            all_hidden, intermediate_output = [], None
+        elif intermediate_output is not None and intermediate_output < 0:
             intermediate_output = len(self.layers) + intermediate_output
         intermediate = None
         h = h.repeat(1, 1, cfg.hc_count)
         for i, layer in enumerate(self.layers):
+            if all_hidden is not None and (only is None or i in only):
+                all_hidden.append(self.hyper_connection_mixer(h).unsqueeze(1))
             h = layer(h, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=optimized_attention,
                       input_ids=input_ids, conv_mask=conv_mask, positions=positions,
                       cache=cache["layers"][i] if cache is not None else None)
             if i == intermediate_output:
                 intermediate = self.hyper_connection_mixer(h)  # streams -> hidden, like the final output
-        return self.hyper_connection_mixer(h), intermediate
+        out = self.hyper_connection_mixer(h)
+        if all_hidden is not None:
+            if only is None or len(self.layers) in only:
+                all_hidden.append(out.unsqueeze(1))
+            intermediate = torch.cat(all_hidden, dim=1) if all_hidden else None
+        return out, intermediate
 
 
 class Qwen4LM(BaseLlama, BaseGenerate, nn.Module):
